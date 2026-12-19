@@ -10,6 +10,9 @@ export default defineConfig({
     dts: true,
     outDir: 'dist',
     clean: true,
+    deps: {
+      neverBundle: ['express', '@types/express'],
+    },
   },
   staged: {
     '*': 'vp check --fix',
