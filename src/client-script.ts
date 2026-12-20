@@ -7,10 +7,6 @@ export function createClientScript(
   return `
     <script ${CLIENT_MARKER}>
         (function() {
-            let ws = null;
-            let reconnectAttempts = 0;
-            let closing = false;
-            const MAX_RECONNECT_ATTEMPTS = 3;
             const quiet = ${clientQuiet ? 'true' : 'false'};
             const reloadPath = ${JSON.stringify(reloadPath)};
 
@@ -20,43 +16,16 @@ export function createClientScript(
                 }
             }
 
-            function connect() {
-                if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-                    log('[express-templates-reload] Max reconnection attempts reached. Stopping auto-reload.');
-                    return;
-                }
+            const source = new EventSource(reloadPath);
 
-                const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-                ws = new WebSocket(protocol + '//' + location.host + reloadPath);
-
-                ws.onopen = function() {
-                    log('[express-templates-reload] Browser connected for auto-reload');
-                    reconnectAttempts = 0;
-                };
-
-                ws.onmessage = function(event) {
-                    if (event.data === 'reload') {
-                        log('[express-templates-reload] Reloading browser');
-                        location.reload();
-                    }
-                };
-
-                ws.onclose = function() {
-                    if (closing) return;
-                    reconnectAttempts++;
-                    log('[express-templates-reload] Connection lost, reconnecting... (attempt ' + reconnectAttempts + ' of ' + MAX_RECONNECT_ATTEMPTS + ')');
-                    setTimeout(connect, 1000);
-                };
-
-                ws.onerror = function() {};
-            }
-
-            connect();
-
-            window.addEventListener('beforeunload', function() {
-                closing = true;
-                if (ws) ws.close();
+            source.addEventListener('reload', function() {
+                log('[express-templates-reload] Reloading browser');
+                location.reload();
             });
+
+            source.onerror = function() {
+                log('[express-templates-reload] Connection lost, reconnecting...');
+            };
         })();
     </script>`;
 }

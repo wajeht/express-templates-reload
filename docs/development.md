@@ -1,10 +1,10 @@
 ## ⚙️ How It Works
 
 1. **File watching**: Uses `fs.watch()` to monitor template and asset changes
-2. **Script injection**: Automatically injects minimal client-side code into HTML responses
-3. **WebSockets**: Establishes a persistent connection between browser and server
+2. **Script injection**: Automatically injects minimal client-side code into HTML responses via standard Express middleware
+3. **Server-Sent Events**: Establishes a persistent connection between browser and server through a plain route on the app
 4. **Real-time notifications**: Changes are pushed immediately when detected
-5. **Auto-reconnection**: Client automatically reconnects if the WebSocket connection is lost
+5. **Auto-reconnection**: The browser reconnects automatically if the connection is lost
 
 ## 📝 Notes
 
@@ -12,7 +12,7 @@
 - When watching directories, you must specify file extensions
 - Watch paths are resolved from `process.cwd()`, so absolute paths are safer in larger apps
 - The client script is automatically injected before the closing `</head>` tag
-- Uses a `/express-templates-reload` WebSocket upgrade path on the attached server
-- Attaches the upgrade handler to the server returned by `app.listen()`, or to a provided `server`
-- Returns a handle with `dispose()` for tearing down watchers and restoring patched app methods
+- The reload endpoint is served at the `/express-templates-reload` route on the app, so no HTTP server reference is required
+- The library does not patch or mutate the Express app; it only adds middleware and a route
+- Returns a handle with `dispose()` for tearing down watchers and ending open connections
 - `options.quiet` suppresses browser logs too unless `options.clientQuiet` overrides it

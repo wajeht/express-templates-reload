@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/wajeht/type/blob/main/LICENSE) [![Open Source Love svg1](https://badges.frapsoft.com/os/v1/open-source.svg?v=103)](https://github.com/wajeht/express-templates-reload)
 [![npm](https://img.shields.io/npm/v/%40wajeht%2Fexpress-templates-reload)](https://www.npmjs.com/package/@wajeht/express-templates-reload)
 
-automatically reload the browser for template and public asset changes in an express app using **WebSockets** for instant reloads
+automatically reload the browser for template and public asset changes in an express app using **Server-Sent Events** for instant reloads
 
 ## 🛠️ Installation
 
@@ -55,7 +55,7 @@ app.listen(80, () => console.log('App is listening on http://localhost'));
 
 ### Custom `http.createServer(app)` apps
 
-If you create the HTTP server yourself, pass it in so the WebSocket upgrade handler can attach to that server:
+If you create the HTTP server yourself, nothing changes — the reload endpoint is a plain route on the app, so no server reference is needed:
 
 ```ts
 import http from 'node:http';
@@ -67,7 +67,6 @@ const server = http.createServer(app);
 
 expressTemplatesReload({
   app,
-  server,
   watch: [{ path: './views', extensions: ['.html'] }],
 });
 
@@ -76,7 +75,7 @@ server.listen(80);
 
 ### Dynamic import in an app factory
 
-This pattern works too. If the app later starts with `app.listen(...)`, passing `app` is enough. If it later starts with a custom server, pass `server` at that point instead.
+This pattern works too. If the app later starts with `app.listen(...)`, passing `app` is enough.
 
 ```ts
 import path from 'node:path';
@@ -117,14 +116,13 @@ export async function createApp() {
 
 ### expressTemplatesReload(config)
 
-Returns an `ExpressTemplatesReloadHandle` with a `dispose()` method for closing watchers, WebSocket state, and restoring patched app methods.
+Returns an `ExpressTemplatesReloadHandle` with a `dispose()` method for closing watchers and ending any open reload connections.
 
 #### Config Options
 
 | Parameter             | Type          | Description                                         |
 | --------------------- | ------------- | --------------------------------------------------- |
 | `app`                 | `Application` | Express application instance                        |
-| `server`              | `Server`      | Optional HTTP/HTTPS server for custom server setups |
 | `watch`               | `Array`       | Array of paths to watch                             |
 | `watch[].path`        | `string`      | File or directory path to watch                     |
 | `watch[].extensions`  | `string[]`    | File extensions to watch (required for directories) |

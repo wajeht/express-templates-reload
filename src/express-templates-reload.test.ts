@@ -3,11 +3,8 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { EventEmitter } from 'node:events';
-import type { Server as HttpServer } from 'node:http';
 import express from 'express';
 import request from 'supertest';
-import WebSocket, { WebSocketServer } from 'ws';
 import {
   describe,
   expect,
@@ -22,47 +19,16 @@ import {
   type ExpressTemplatesReloadHandle,
 } from './express-templates-reload.js';
 
-type AppWithResponse = express.Application & {
-  response: { send: typeof express.response.send };
-};
-
-function createMockServer(): HttpServer {
-  return new EventEmitter() as HttpServer;
-}
-
-function createMockClient() {
-  const client = new EventEmitter() as EventEmitter & {
-    readyState: number;
-    send: ReturnType<typeof vi.fn>;
-    close: ReturnType<typeof vi.fn>;
-  };
-
-  client.readyState = WebSocket.OPEN;
-  client.send = vi.fn();
-  client.close = vi.fn(() => {
-    client.emit('close');
-  });
-
-  return client;
-}
-
-function createMockWatcher() {
-  return {
-    on: vi.fn(),
-    close: vi.fn(),
-  } as any;
-}
-
 function setupFileWatchMocks(
   options: {
     isDirectory?: boolean;
-    watcher?: ReturnType<typeof createMockWatcher>;
+    watcher?: { on: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> };
     implementation?: (...args: any[]) => any;
   } = {},
 ) {
   const {
     isDirectory = false,
-    watcher = createMockWatcher(),
+    watcher = { on: vi.fn(), close: vi.fn() },
     implementation,
   } = options;
   const statSpy = vi.spyOn(fs, 'statSync');
@@ -73,31 +39,10 @@ function setupFileWatchMocks(
   if (implementation) {
     watchSpy.mockImplementation(implementation as any);
   } else {
-    watchSpy.mockReturnValue(watcher);
+    watchSpy.mockReturnValue(watcher as any);
   }
 
   return { statSpy, watchSpy, watcher };
-}
-
-function installUpgradeMock(fakeClient = createMockClient()) {
-  const handleUpgradeSpy = vi
-    .spyOn(WebSocketServer.prototype, 'handleUpgrade')
-    .mockImplementation((_req, _socket, _head, callback) => {
-      callback(fakeClient as any, {} as any);
-    });
-
-  return { fakeClient, handleUpgradeSpy };
-}
-
-function emitUpgrade(fakeServer: HttpServer): void {
-  fakeServer.emit(
-    'upgrade',
-    {
-      url: '/express-templates-reload',
-    },
-    {} as any,
-    Buffer.alloc(0),
-  );
 }
 
 function mountHtmlRoute(
@@ -188,12 +133,13 @@ describe('expressTemplatesReload', () => {
     ).toBe(1);
   });
 
-  it('should attach WebSocket upgrade handling when using app.listen', () => {
+  it('should not patch app.listen or app.response.send', () => {
     setupFileWatchMocks();
-    const fakeServer = createMockServer();
-    const originalListen = vi.fn(() => fakeServer);
-    const { fakeClient, handleUpgradeSpy } = installUpgradeMock();
-    app.listen = originalListen as any;
+    const appWithResponse = app as typeof app & {
+      response: { send: unknown };
+    };
+    const originalListen = Reflect.get(app, 'listen');
+    const originalSend = Reflect.get(appWithResponse.response, 'send');
 
     expressTemplatesReload({
       app,
@@ -201,113 +147,34 @@ describe('expressTemplatesReload', () => {
       options: { quiet: true },
     });
 
-    const returnedServer = app.listen();
-
-    emitUpgrade(fakeServer);
-
-    expect(returnedServer).toBe(fakeServer);
-    expect(originalListen).toHaveBeenCalled();
-    expect(handleUpgradeSpy).toHaveBeenCalledTimes(1);
-    expect(fakeClient.send).toHaveBeenCalledWith('connected');
+    expect(Reflect.get(app, 'listen')).toBe(originalListen);
+    expect(Reflect.get(appWithResponse.response, 'send')).toBe(originalSend);
   });
 
-  it('should attach WebSocket upgrade handling to a provided server', () => {
+  it('should serve the reload endpoint as server-sent events', async () => {
     setupFileWatchMocks();
-    const fakeServer = createMockServer();
-    const { fakeClient, handleUpgradeSpy } = installUpgradeMock();
 
     expressTemplatesReload({
       app,
-      server: fakeServer,
       watch: [{ path: './test.txt' }],
       options: { quiet: true },
     });
 
-    emitUpgrade(fakeServer);
+    const response = await request(app)
+      .get('/express-templates-reload')
+      .buffer(false)
+      .parse((res, callback) => {
+        res.setEncoding('utf8');
+        res.on('data', () => {
+          callback(null, undefined);
+          (res as unknown as { destroy(): void }).destroy();
+        });
+        res.on('error', () => callback(null, undefined));
+      })
+      .expect(200);
 
-    expect(handleUpgradeSpy).toHaveBeenCalledTimes(1);
-    expect(fakeClient.send).toHaveBeenCalledWith('connected');
-  });
-
-  it('should send reload messages to connected WebSocket clients', () => {
-    const fakeServer = createMockServer();
-    let watchCallback:
-      | ((eventType: string, filename: string) => void)
-      | undefined;
-
-    const { fakeClient, handleUpgradeSpy } = installUpgradeMock();
-    setupFileWatchMocks({
-      implementation: (
-        _path: fs.PathLike,
-        optionsOrListener: fs.WatchOptions | fs.WatchListener<string>,
-        callback?: fs.WatchListener<string>,
-      ) => {
-        const resolvedCallback =
-          typeof optionsOrListener === 'function'
-            ? optionsOrListener
-            : callback;
-        watchCallback = resolvedCallback as
-          | ((eventType: string, filename: string) => void)
-          | undefined;
-        return createMockWatcher();
-      },
-    });
-
-    expressTemplatesReload({
-      app,
-      server: fakeServer,
-      watch: [{ path: './test.txt' }],
-      options: { quiet: true },
-    });
-
-    emitUpgrade(fakeServer);
-
-    expect(handleUpgradeSpy).toHaveBeenCalledTimes(1);
-    expect(watchCallback).toBeDefined();
-
-    watchCallback!('change', 'test.txt');
-
-    expect(fakeClient.send).toHaveBeenNthCalledWith(1, 'connected');
-    expect(fakeClient.send).toHaveBeenNthCalledWith(2, 'reload');
-  });
-
-  it('should inject client script into HTML responses with case-insensitive head matching', async () => {
-    setupFileWatchMocks();
-
-    expressTemplatesReload({ app, watch: [{ path: './test.txt' }] });
-    mountHtmlRoute(app, '<HTML><HEAD></HEAD><BODY>Test</BODY></HTML>');
-    const response = await requestOk(app);
-
-    expect(response.text).toContain('new WebSocket(');
-    expect(response.text).toContain(CLIENT_MARKER);
-  });
-
-  it('should inject before body when head is missing', async () => {
-    setupFileWatchMocks();
-
-    expressTemplatesReload({ app, watch: [{ path: './test.txt' }] });
-    mountHtmlRoute(app, '<html><body>Test</body></html>');
-    const response = await requestOk(app);
-
-    expect(response.text).toContain('new WebSocket(');
-    expect(response.text.indexOf(CLIENT_MARKER)).toBeLessThan(
-      response.text.indexOf('</body>'),
-    );
-  });
-
-  it('should not inject script into non-HTML responses', async () => {
-    setupFileWatchMocks();
-
-    expressTemplatesReload({ app, watch: [{ path: './test.txt' }] });
-
-    app.get('/api', (_req, res) => {
-      res.json({ message: 'API response' });
-    });
-
-    const response = await request(app).get('/api').expect(200);
-
-    expect(response.text).not.toContain('WebSocket');
-    expect(response.text).not.toContain('<script');
+    expect(response.headers['content-type']).toContain('text/event-stream');
+    expect(response.headers['cache-control']).toBe('no-cache');
   });
 
   it('should suppress client logs when quiet is enabled', async () => {
@@ -348,15 +215,8 @@ describe('expressTemplatesReload', () => {
     }).toThrow('Extensions must be provided for directory: ./views');
   });
 
-  it('should dispose watchers and restore app methods', async () => {
-    const watcher = createMockWatcher();
-    const wsServerCloseSpy = vi
-      .spyOn(WebSocketServer.prototype, 'close')
-      .mockImplementation(function (this: WebSocketServer) {
-        return this;
-      });
-    const originalSend = (app as AppWithResponse).response.send;
-
+  it('should dispose watchers and stop injecting the client script', async () => {
+    const watcher = { on: vi.fn(), close: vi.fn() };
     setupFileWatchMocks({ watcher });
 
     const handle = expressTemplatesReload({
@@ -374,13 +234,49 @@ describe('expressTemplatesReload', () => {
     expect(beforeDispose.text).toContain(CLIENT_MARKER);
     expect(afterDispose.text).not.toContain(CLIENT_MARKER);
     expect(watcher.close).toHaveBeenCalledTimes(1);
-    expect(wsServerCloseSpy).toHaveBeenCalledTimes(1);
-    expect(typeof app.listen).toBe('function');
-    expect((app as AppWithResponse).response.send).toBe(originalSend);
     expect(() => handle.dispose()).not.toThrow();
   });
 
-  it('should establish a real WebSocket connection and send reload when sockets are available', async () => {
+  it('should not inject script into non-HTML responses', async () => {
+    setupFileWatchMocks();
+
+    expressTemplatesReload({ app, watch: [{ path: './test.txt' }] });
+
+    app.get('/api', (_req, res) => {
+      res.json({ message: 'API response' });
+    });
+
+    const response = await request(app).get('/api').expect(200);
+
+    expect(response.text).not.toContain('WebSocket');
+    expect(response.text).not.toContain('<script');
+  });
+
+  it('should inject before body when head is missing', async () => {
+    setupFileWatchMocks();
+
+    expressTemplatesReload({ app, watch: [{ path: './test.txt' }] });
+    mountHtmlRoute(app, '<html><body>Test</body></html>');
+    const response = await requestOk(app);
+
+    expect(response.text).toContain('new EventSource(');
+    expect(response.text.indexOf(CLIENT_MARKER)).toBeLessThan(
+      response.text.indexOf('</body>'),
+    );
+  });
+
+  it('should inject client script into HTML responses with case-insensitive head matching', async () => {
+    setupFileWatchMocks();
+
+    expressTemplatesReload({ app, watch: [{ path: './test.txt' }] });
+    mountHtmlRoute(app, '<HTML><HEAD></HEAD><BODY>Test</BODY></HTML>');
+    const response = await requestOk(app);
+
+    expect(response.text).toContain('new EventSource(');
+    expect(response.text).toContain(CLIENT_MARKER);
+  });
+
+  it('should establish a real SSE connection and send reload when sockets are available', async () => {
     const tmpFile = path.join(
       os.tmpdir(),
       `express-templates-reload-${Date.now()}-${Math.random()}.txt`,
@@ -393,7 +289,6 @@ describe('expressTemplatesReload', () => {
     try {
       handle = expressTemplatesReload({
         app,
-        server,
         watch: [{ path: tmpFile }],
         options: { quiet: true },
       });
@@ -404,39 +299,41 @@ describe('expressTemplatesReload', () => {
       }
 
       const port = (server.address() as AddressInfo).port;
-      const messages = await new Promise<string[]>((resolve, reject) => {
-        const socket = new WebSocket(
-          `ws://127.0.0.1:${port}/express-templates-reload`,
-        );
+      const events = await new Promise<string[]>((resolve, reject) => {
         const seen: string[] = [];
         const timeout = setTimeout(() => {
-          socket.terminate();
-          reject(new Error('Timed out waiting for WebSocket reload'));
+          req.destroy();
+          reject(new Error('Timed out waiting for SSE reload'));
         }, 5_000);
 
-        socket.on('message', (data) => {
-          const message = String(data as unknown);
-          seen.push(message);
+        const req = http.get(
+          `http://127.0.0.1:${port}/express-templates-reload`,
+          (res) => {
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+              const text = String(chunk);
+              seen.push(text);
 
-          if (message === 'connected') {
-            fs.writeFileSync(tmpFile, `after-${Date.now()}`);
-            return;
-          }
+              if (text.includes('retry:')) {
+                fs.writeFileSync(tmpFile, `after-${Date.now()}`);
+              }
 
-          if (message === 'reload') {
-            clearTimeout(timeout);
-            socket.close();
-            resolve(seen);
-          }
-        });
+              if (text.includes('event: reload')) {
+                clearTimeout(timeout);
+                req.destroy();
+                resolve(seen);
+              }
+            });
+          },
+        );
 
-        socket.on('error', (error) => {
+        req.on('error', (error) => {
           clearTimeout(timeout);
           reject(error);
         });
       });
 
-      expect(messages).toEqual(expect.arrayContaining(['connected', 'reload']));
+      expect(events.join('')).toContain('event: reload');
     } finally {
       handle?.dispose();
       if (server.listening) {

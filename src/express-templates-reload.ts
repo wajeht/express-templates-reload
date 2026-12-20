@@ -1,9 +1,6 @@
 import fs from 'node:fs';
-import type { IncomingMessage, Server as HttpServer } from 'node:http';
-import type { Server as HttpsServer } from 'node:https';
-import type { Duplex } from 'node:stream';
-import type { Application, Response } from 'express';
-import WebSocket, { WebSocketServer } from 'ws';
+import type { Response } from 'express';
+import type { Application } from 'express';
 import { createClientScript, injectClientScript } from './client-script.js';
 import { logger } from './logger.js';
 
@@ -18,30 +15,16 @@ export type ExpressTemplatesReloadHandle = {
   dispose(): void;
 };
 
-type UpgradeServer = HttpServer | HttpsServer;
-type UpgradeListener = (
-  req: IncomingMessage,
-  socket: Duplex,
-  head: Buffer,
-) => void;
-type ResponseSend = (this: Response, body?: any) => Response;
-type AppWithResponse = Application & { response: { send: ResponseSend } };
+type SseClient = Response;
 
 type ReloadState = ExpressTemplatesReloadHandle & {
   quiet: boolean;
   clientQuiet: boolean;
   clientScript: string;
   disposed: boolean;
-  wsClients: Set<WebSocket>;
-  wsServer: WebSocketServer;
-  watchedKeys: Set<string>;
+  sseClients: Set<SseClient>;
   watchers: fs.FSWatcher[];
-  upgradeHandlers: Map<UpgradeServer, UpgradeListener>;
-  originalListen?: Application['listen'];
-  patchedListen?: Application['listen'];
-  originalResponseSend: ResponseSend;
-  patchedResponseSend: ResponseSend;
-  attachServer(server: UpgradeServer): void;
+  watchedKeys: Set<string>;
   registerWatches(watch: WatchConfig[]): void;
   refreshClientScript(): void;
 };
@@ -90,23 +73,18 @@ function createFileMatcher(isDirectory: boolean, extensions?: string[]) {
   };
 }
 
-function removeClient(state: ReloadState, client: WebSocket): void {
-  state.wsClients.delete(client);
+function removeClient(state: ReloadState, client: SseClient): void {
+  state.sseClients.delete(client);
 }
 
 function notifyClients(state: ReloadState, changedFile: string): void {
-  if (!state.quiet && state.wsClients.size > 0) {
+  if (!state.quiet && state.sseClients.size > 0) {
     logger.info(`Reloading browser (${changedFile})`);
   }
 
-  state.wsClients.forEach((client) => {
+  state.sseClients.forEach((client) => {
     try {
-      if (client.readyState !== WebSocket.OPEN) {
-        removeClient(state, client);
-        return;
-      }
-
-      client.send('reload');
+      client.write(`event: reload\ndata: ${changedFile}\n\n`);
     } catch {
       removeClient(state, client);
     }
@@ -122,70 +100,20 @@ function closeQuietly(
 }
 
 function createReloadState(app: Application): ReloadState {
-  const appWithResponse = app as AppWithResponse;
-  const wsClients = new Set<WebSocket>();
-  const wsServer = new WebSocketServer({ noServer: true });
+  const sseClients = new Set<SseClient>();
   const watchedKeys = new Set<string>();
   const watchers: fs.FSWatcher[] = [];
-  const upgradeHandlers = new Map<UpgradeServer, UpgradeListener>();
-  const originalResponseSend = appWithResponse.response.send;
 
   const state: ReloadState = {
     quiet: false,
     clientQuiet: false,
     clientScript: '',
     disposed: false,
-    wsClients,
-    wsServer,
-    watchedKeys,
+    sseClients,
     watchers,
-    upgradeHandlers,
-    originalListen: undefined,
-    patchedListen: undefined,
-    originalResponseSend,
-    patchedResponseSend(this: Response, body?: any): Response {
-      if (state.disposed || typeof body !== 'string') {
-        return state.originalResponseSend.call(this, body);
-      }
-
-      return state.originalResponseSend.call(
-        this,
-        injectClientScript(body, state.clientScript),
-      );
-    },
+    watchedKeys,
     refreshClientScript(): void {
       state.clientScript = createClientScript(RELOAD_PATH, state.clientQuiet);
-    },
-    attachServer(targetServer: UpgradeServer): void {
-      if (state.disposed || state.upgradeHandlers.has(targetServer)) {
-        return;
-      }
-
-      const upgradeListener: UpgradeListener = (req, socket, head) => {
-        if (state.disposed) {
-          socket.destroy();
-          return;
-        }
-
-        if ((req.url || '').split('?')[0] !== RELOAD_PATH) {
-          return;
-        }
-
-        state.wsServer.handleUpgrade(req, socket, head, (client) => {
-          state.wsClients.add(client);
-          client.send('connected');
-
-          if (!state.quiet) {
-            logger.info('Browser connected for auto-reload');
-          }
-
-          client.on('close', () => removeClient(state, client));
-          client.on('error', () => removeClient(state, client));
-        });
-      };
-
-      state.upgradeHandlers.set(targetServer, upgradeListener);
-      targetServer.on('upgrade', upgradeListener);
     },
     registerWatches(watch: WatchConfig[]): void {
       watch.forEach(({ path: watchPath, extensions }) => {
@@ -251,32 +179,60 @@ function createReloadState(app: Application): ReloadState {
       state.watchers.length = 0;
       state.watchedKeys.clear();
 
-      state.wsClients.forEach((client) => {
-        closeQuietly(client);
+      state.sseClients.forEach((client) => {
+        client.end();
       });
-      state.wsClients.clear();
-
-      closeQuietly(state.wsServer);
-
-      state.upgradeHandlers.forEach((listener, targetServer) => {
-        targetServer.off('upgrade', listener);
-      });
-      state.upgradeHandlers.clear();
-
-      if (state.patchedListen && app.listen === state.patchedListen) {
-        app.listen = state.originalListen as Application['listen'];
-      }
-
-      if (appWithResponse.response.send === state.patchedResponseSend) {
-        appWithResponse.response.send = state.originalResponseSend;
-      }
+      state.sseClients.clear();
 
       APP_STATES.delete(app);
     },
   };
 
   state.refreshClientScript();
-  appWithResponse.response.send = state.patchedResponseSend;
+
+  // Inject the reload client script into HTML responses. This is standard
+  // Express middleware scoped to each request: we intercept only this
+  // request's `res.send`, so nothing on the app object is mutated and there
+  // is nothing to restore on dispose. We hook `send` (not `end`) because
+  // Express computes `Content-Length` from the body inside `send`.
+  app.use((req, res, next) => {
+    if (state.disposed || req.path === RELOAD_PATH) {
+      next();
+      return;
+    }
+
+    const originalSend = res.send;
+    res.send = function (this: Response, body?: any) {
+      if (typeof body === 'string') {
+        body = injectClientScript(body, state.clientScript);
+      }
+
+      return originalSend.call(this, body);
+    } as typeof res.send;
+
+    next();
+  });
+
+  // Serve the reload signal over Server-Sent Events. This is a plain route on
+  // the app, so no HTTP server object is required and no `listen` interception
+  // is needed. EventSource reconnects automatically on the client.
+  app.get(RELOAD_PATH, (req, res) => {
+    if (state.disposed) {
+      res.status(503).end();
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write('retry: 1000\n\n');
+
+    sseClients.add(res);
+    req.on('close', () => removeClient(state, res));
+  });
 
   return state;
 }
@@ -287,12 +243,10 @@ function createReloadState(app: Application): ReloadState {
  */
 export function expressTemplatesReload({
   app,
-  server,
   watch,
   options = {},
 }: {
   app: Application;
-  server?: HttpServer | HttpsServer;
   watch: WatchConfig[];
   options?: ExpressTemplatesReloadOptions;
 }): ExpressTemplatesReloadHandle {
@@ -302,22 +256,6 @@ export function expressTemplatesReload({
   APP_STATES.set(app, state);
 
   updateStateOptions(state, options);
-
-  if (!state.originalListen) {
-    state.originalListen = app.listen.bind(app);
-    state.patchedListen = ((...args: any[]) => {
-      const startedServer = state.originalListen!.apply(app, args as any);
-      state.attachServer(startedServer);
-      return startedServer;
-    }) as Application['listen'];
-
-    app.listen = state.patchedListen;
-  }
-
-  if (server) {
-    state.attachServer(server);
-  }
-
   state.registerWatches(watch);
 
   return state;
