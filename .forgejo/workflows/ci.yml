@@ -8,18 +8,6 @@ on:
 jobs:
   ci:
     name: Check package and tests
-    runs-on: walker
-    timeout-minutes: 15
-    container:
-      image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
-    steps:
-      - name: Check out the exact commit
-        run: |
-          test ! -S /var/run/docker.sock
-          git init -q
-          git remote add origin "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git"
-          git -c credential.helper='!f() { echo username=x-access-token; echo "password=$FORGEJO_TOKEN"; }; f' \
-            fetch --depth=1 origin "$FORGEJO_SHA"
-          git checkout --detach FETCH_HEAD
-      - run: npm ci
-      - run: npm run ci
+    uses: wajeht/workflows/.forgejo/workflows/node.yml@62250772aee39dfcd69134b190e52f2dc2eb812a
+    with:
+      scripts: ci
